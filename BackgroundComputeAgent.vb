@@ -1,22 +1,23 @@
 ﻿Imports System.Threading
 
 ''' <summary>
-''' Executes parallel computations in a background thread and safely exchanges data with the 
+''' Executes parallel computations in a background thread and safely exchanges data with the
 ''' main thread using double buffering.
 ''' </summary>
 Public NotInheritable Class BackgroundComputeAgent(Of T As Structure)
     Implements IDisposable
-    
+
     Private ReadOnly _targetIntervalMs As Integer
     Private ReadOnly _dataLength As Integer
     Private ReadOnly _computeFunc As Func(Of Integer, T)   ' Delegate for computing a single element
     Private ReadOnly _onDataReady As Action(Of T())        ' Callback when data is ready (executed on main thread)
+    Private ReadOnly _token As CancellationToken
 
     Private _bufferCurrent As T()      ' Current buffer for rendering (read by main thread)
     Private _bufferBackground As T()   ' Background buffer for computation (written by child thread)
 
-    ' Use an integer as an atomic flag for Interlocked operations 
-    Private _swapFlag As Integer    ' 0 = no swap pending, 1 = swap pending
+    ' 0 = producer may write, 1 = completed buffer is ready, 2 = consumer is swapping
+    Private _bufferState As Integer
     Private ReadOnly _cts As New CancellationTokenSource
     Private _workerTask As Task
     Private disposedValue As Boolean
@@ -30,8 +31,11 @@ Public NotInheritable Class BackgroundComputeAgent(Of T As Structure)
     ''' <param name="targetIntervalMs">Target computation interval (in milliseconds), default 33ms (≈ 30fps).</param>
     Public Sub New(dataLength As Integer, computeFunc As Func(Of Integer, T),
                    onDataReady As Action(Of T()), Optional targetIntervalMs As Integer = 33)
-        If dataLength <= 0 Then 
+        If dataLength <= 0 Then
             Throw New ArgumentException("dataLength must be greater than 0", NameOf(dataLength))
+        End If
+        If targetIntervalMs < 0 Then
+            Throw New ArgumentOutOfRangeException(NameOf(targetIntervalMs), "The interval cannot be negative.")
         End If
         ArgumentNullException.ThrowIfNull(computeFunc)
         ArgumentNullException.ThrowIfNull(onDataReady)
@@ -40,6 +44,7 @@ Public NotInheritable Class BackgroundComputeAgent(Of T As Structure)
         _computeFunc = computeFunc
         _onDataReady = onDataReady
         _targetIntervalMs = targetIntervalMs
+        _token = _cts.Token
 
         ' Initialize double buffers
         _bufferCurrent = New T(_dataLength - 1) {}
@@ -53,8 +58,12 @@ Public NotInheritable Class BackgroundComputeAgent(Of T As Structure)
     ''' Call this method during the "Initialize" phase of your game app.
     ''' </remarks>
     Public Sub BeginCompute()
+        ObjectDisposedException.ThrowIf(disposedValue, NameOf(BackgroundComputeAgent(Of T)))
+        If _token.IsCancellationRequested Then
+            Throw New InvalidOperationException("The computation agent cannot be restarted after it has been stopped.")
+        End If
         If _workerTask IsNot Nothing AndAlso Not _workerTask.IsCompleted Then Exit Sub
-        _workerTask = Task.Run(AddressOf WorkerLoop, _cts.Token)
+        _workerTask = Task.Run(AddressOf WorkerLoop)
     End Sub
 
     ''' <summary>
@@ -62,8 +71,10 @@ Public NotInheritable Class BackgroundComputeAgent(Of T As Structure)
     ''' </summary>
     ''' <remarks>
     ''' Call this method during the "UnloadContent" or "Dispose" phases of your game app.
+    ''' An agent cannot be restarted after it has been stopped.
     ''' </remarks>
     Public Sub EndCompute()
+        If disposedValue Then Exit Sub
         If Not _cts.IsCancellationRequested Then _cts.Cancel()
     End Sub
 
@@ -73,13 +84,11 @@ Public NotInheritable Class BackgroundComputeAgent(Of T As Structure)
     ''' <param name="timeoutMs">Timeout in milliseconds</param>
     ''' <returns>True if the task stopped within the timeout, False otherwise</returns>
     Public Function WaitForStop(Optional timeoutMs As Integer = 3000) As Boolean
-        If _workerTask Is Nothing OrElse _workerTask.IsCompleted Then Return True
-
-        Try
-            Return _workerTask.Wait(timeoutMs)
-        Catch ex As AggregateException
-            Return False
-        End Try
+        If timeoutMs < Timeout.Infinite Then
+            Throw New ArgumentOutOfRangeException(NameOf(timeoutMs), "The timeout must be -1 or non-negative.")
+        End If
+        If _workerTask Is Nothing Then Return True
+        Return _workerTask.Wait(timeoutMs)
     End Function
 
     ''' <summary>
@@ -93,23 +102,36 @@ Public NotInheritable Class BackgroundComputeAgent(Of T As Structure)
     End Property
 
     ''' <summary>
-    ''' Main thread call: Checks and triggers data exchange.
+    ''' Main thread call: Checks and triggers data exchange between buffers.
     ''' </summary>
     ''' <remarks>
     ''' Call this method during the main thread's "Update" phase.
     ''' </remarks>
     ''' <returns>Whether a data exchange occurred</returns>
+    <Obsolete("For clarity, use the TrySwapBuffer method instead.")>
     Public Function TrySwap() As Boolean
-        ' Atomically check-and-reset swap flag (0 = no swap, 1 = swap requested)
-        If Interlocked.CompareExchange(_swapFlag, 0, 1) = 1 Then
-            ' Swap double buffer pointers (atomic operation)
+        Return TrySwapBuffer()
+    End Function
+
+    ''' <summary>
+    ''' Main thread call: Checks and triggers data exchange between buffers.
+    ''' </summary>
+    ''' <remarks>
+    ''' Call this method during the main thread's "Update" phase.
+    ''' </remarks>
+    ''' <returns>Whether a data exchange occurred</returns>
+    Public Function TrySwapBuffer() As Boolean
+        If Interlocked.CompareExchange(_bufferState, 2, 1) = 1 Then
             Dim temp = _bufferCurrent
             _bufferCurrent = _bufferBackground
             _bufferBackground = temp
 
-            ' Trigger main thread callback
-            _onDataReady?.Invoke(_bufferCurrent)
-            Return True
+            Try
+                _onDataReady.Invoke(_bufferCurrent)
+                Return True
+            Finally
+                Interlocked.Exchange(_bufferState, 0)
+            End Try
         End If
         Return False
     End Function
@@ -123,26 +145,31 @@ Public NotInheritable Class BackgroundComputeAgent(Of T As Structure)
     ''' <returns>Task that represents the asynchronous operation</returns>
     ''' <exception cref="OperationCanceledException">If the task is canceled</exception>
     Private Async Function WorkerLoop() As Task
-        Do Until _cts.Token.IsCancellationRequested
+        Do Until _token.IsCancellationRequested
+            While Interlocked.CompareExchange(_bufferState, 0, 0) <> 0
+                Try
+                    Await Task.Delay(1, _token)
+                Catch ex As OperationCanceledException When _token.IsCancellationRequested
+                    Exit Function
+                End Try
+            End While
+
             Dim startTime = Stopwatch.GetTimestamp()
             Try
-                Parallel.For(0, _dataLength, Sub(i) _bufferBackground(i) = _computeFunc(i))
-            Catch ex As OperationCanceledException
-                Exit Do
+                Dim options As New ParallelOptions With {.CancellationToken = _token}
+                Parallel.For(0, _dataLength, options, Sub(i) _bufferBackground(i) = _computeFunc(i))
+            Catch ex As OperationCanceledException When _token.IsCancellationRequested
+                Return
             End Try
-            ' Signal that a swap is pending (set to 1)
-            Interlocked.Exchange(_swapFlag, 1)
+            Interlocked.Exchange(_bufferState, 1)
 
-            ' Calculate elapsed time for this iteration
             Dim elapsedMs = (Stopwatch.GetTimestamp() - startTime) * 1000.0 / Stopwatch.Frequency
-            ' Dynamic throttling - yield CPU if computation is faster than target interval.
             If elapsedMs < _targetIntervalMs Then
                 Dim delayMs = CInt(_targetIntervalMs - elapsedMs)
                 Try
-                    Await Task.Delay(delayMs, _cts.Token)
-                Catch ex As Exception When TypeOf ex Is TaskCanceledException OrElse
-                        TypeOf ex Is OperationCanceledException
-                    Exit Do  ' Normal cancellation, exit loop
+                    Await Task.Delay(delayMs, _token)
+                Catch ex As OperationCanceledException When _token.IsCancellationRequested
+                    Exit Function
                 End Try
             End If
         Loop
@@ -160,11 +187,12 @@ Public NotInheritable Class BackgroundComputeAgent(Of T As Structure)
         If Not disposedValue Then
             If disposing Then
                 EndCompute()
-                WaitForStop(3000)
-                _cts?.Dispose()
-                If _workerTask IsNot Nothing Then _workerTask = Nothing
+                Try
+                    WaitForStop(3000)
+                Finally
+                    If _workerTask Is Nothing OrElse _workerTask.IsCompleted Then _cts.Dispose()
+                End Try
             End If
-
             disposedValue = True
         End If
     End Sub

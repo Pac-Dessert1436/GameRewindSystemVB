@@ -1,3 +1,5 @@
+Imports System.Runtime.ExceptionServices
+
 ''' <summary>
 ''' Rewind system for game scenarios (event-driven, thread-safe singleton).
 ''' </summary>
@@ -22,7 +24,23 @@ Public NotInheritable Class GameRewindSystem(Of T)
 
     Private ReadOnly _rewindables As New List(Of IRewindable(Of T))
     Private ReadOnly _lock As New Object
+    Private ReadOnly _operationLock As New Object
     Private ReadOnly _executed As New List(Of HistoryEntry)
+
+    Private Shared Sub InvokeLog(logAction As Action(Of String), message As String, ByRef firstError As Exception)
+        If logAction Is Nothing Then Exit Sub
+        Try
+            logAction.Invoke(message)
+        Catch ex As Exception
+            If firstError Is Nothing Then firstError = ex
+        End Try
+    End Sub
+
+    Private Shared Sub Rethrow(exceptionToThrow As Exception)
+        If exceptionToThrow IsNot Nothing Then
+            ExceptionDispatchInfo.Capture(exceptionToThrow).Throw()
+        End If
+    End Sub
 
     ''' <summary>
     ''' Represents an entry in the execution history.
@@ -80,36 +98,46 @@ Public NotInheritable Class GameRewindSystem(Of T)
     ''' </summary>
     ''' <param name="logAction">Optional logging action for execution status.</param>
     Public Sub ExecuteBatch(Optional logAction As Action(Of String) = Nothing)
-        Dim batch As List(Of HistoryEntry) = Nothing
+        SyncLock _operationLock
+            Dim batch As List(Of HistoryEntry)
+            SyncLock _lock
+                If _rewindables.Count = 0 Then
+                    batch = Nothing
+                Else
+                    batch = Aggregate rw In _rewindables
+                                Select New HistoryEntry(rw, False) Into ToList()
+                    _rewindables.Clear()
+                End If
+            End SyncLock
 
-        SyncLock _lock
-            If _rewindables.Count = 0 Then
+            If batch Is Nothing Then
                 logAction?.Invoke("No pending operations to execute")
                 Exit Sub
             End If
-            batch = Aggregate rw In _rewindables
-                        Select New HistoryEntry(rw, False) Into ToList()
-            _rewindables.Clear()
-        End SyncLock
 
-        For i As Integer = 0 To batch.Count - 1
-            Dim entry = batch(i)
-            Dim rwTypeName = entry.Rewindable.GetType().Name
+            Dim logError As Exception = Nothing
             Try
-                entry.Rewindable.Execute()
-                batch(i) = New HistoryEntry(entry.Rewindable, True)
-                logAction?.Invoke($"Operation executed: {rwTypeName}")
-            Catch ex As Exception
-                batch(i) = New HistoryEntry(entry.Rewindable, False)
-                logAction?.Invoke($"Operation failed: {rwTypeName} - {ex.Message}")
+                For i As Integer = 0 To batch.Count - 1
+                    Dim entry = batch(i)
+                    Dim rwTypeName = entry.Rewindable.GetType().Name
+                    Try
+                        entry.Rewindable.Execute()
+                        batch(i) = New HistoryEntry(entry.Rewindable, True)
+                    Catch ex As Exception
+                        InvokeLog(logAction, $"Operation failed: {rwTypeName} - {ex.Message}", logError)
+                        Continue For
+                    End Try
+                    InvokeLog(logAction, $"Operation executed: {rwTypeName}", logError)
+                Next i
+            Finally
+                SyncLock _lock
+                    _executed.AddRange(batch.Where(Function(entry) entry.IsExecuted))
+                End SyncLock
             End Try
-        Next i
 
-        SyncLock _lock
-            _executed.AddRange(batch)
+            InvokeLog(logAction, $"Batch of {batch.Count} operations processed", logError)
+            Rethrow(logError)
         End SyncLock
-
-        logAction?.Invoke($"Batch of {batch.Count} operations processed")
     End Sub
 
     ''' <summary>
@@ -122,26 +150,34 @@ Public NotInheritable Class GameRewindSystem(Of T)
     Public Sub TriggerRewind(reason As RewindReason, Optional message As String = Nothing,
             Optional logAction As Action(Of String) = Nothing)
 
-        message = If(message, $"Rewind triggered for '{reason}'")
-        RaiseEvent RewindRequested(reason, message)
+        SyncLock _operationLock
+            message = If(message, $"Rewind triggered for '{reason}'")
+            RaiseEvent RewindRequested(reason, message)
 
-        Dim toRewind As List(Of HistoryEntry)
+            Dim toRewind As List(Of HistoryEntry)
+            SyncLock _lock
+                toRewind = _executed.ToList()
+                _executed.Clear()
+            End SyncLock
 
-        SyncLock _lock
-            toRewind = _executed.ToList()
-            _executed.Clear()
+            Dim logError As Exception = Nothing
+            For Each entry In Enumerable.Reverse(toRewind)
+                Dim rwTypeName = entry.Rewindable.GetType().Name
+                Dim rewindError As Exception = Nothing
+                Try
+                    entry.Rewindable.Rewind(reason, message)
+                Catch ex As Exception
+                    rewindError = ex
+                End Try
+
+                If rewindError Is Nothing Then
+                    InvokeLog(logAction, $"Rewind completed: {rwTypeName} | Message: {message}", logError)
+                Else
+                    InvokeLog(logAction, $"Rewind failed: {rwTypeName} - {rewindError.Message}", logError)
+                End If
+            Next entry
+            Rethrow(logError)
         End SyncLock
-
-        For Each entry In Enumerable.Reverse(toRewind)
-            Dim rwTypeName = entry.Rewindable.GetType().Name
-            If Not entry.IsExecuted Then Continue For
-            Try
-                entry.Rewindable.Rewind(reason, message)
-                logAction?.Invoke($"Rewind completed: {rwTypeName} | Message: {message}")
-            Catch ex As Exception
-                logAction?.Invoke($"Rewind failed: {rwTypeName} - {ex.Message}")
-            End Try
-        Next entry
     End Sub
 
     ''' <summary>
@@ -179,8 +215,10 @@ Public NotInheritable Class GameRewindSystem(Of T)
     ''' Clear all executed item history (prevents rewinding cleared items).
     ''' </summary>
     Public Sub ClearExecutedHistory()
-        SyncLock _lock
-            _executed.Clear()
+        SyncLock _operationLock
+            SyncLock _lock
+                _executed.Clear()
+            End SyncLock
         End SyncLock
     End Sub
 End Class

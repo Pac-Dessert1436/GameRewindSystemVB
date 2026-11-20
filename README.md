@@ -1,13 +1,15 @@
 # `ChronoStateVB` - Game State Management Toolkit for VB.NET
 
-`ChronoStateVB` is a robust game state management toolkit tailored for VB.NET, offering two core capabilities: **parallel background computation** with lock-free double buffering, and **event-driven rewind/undo functionality** with state checkpointing.
+`ChronoStateVB` is a game state management toolkit tailored for VB.NET, offering **parallel background computation** with double buffering, **event aggregation**, a simple game state machine, and **rewind/undo functionality** with state checkpointing.
 
 Built specifically for VB.NET game development, this library integrates seamlessly with popular frameworks including [MonoGame](https://www.monogame.net/) and DualBrain's [vbPixelGameEngine](https://github.com/DualBrain/vbPixelGameEngine), as well as other custom VB.NET game projects.
 
 ## Features
 
-- **BackgroundComputeAgent** — Run parallel computations on a background thread and safely exchange data with the main thread via lock-free double buffering
-- **GameRewindSystem** — Event-driven, thread-safe singleton that executes operations in batch and rewinds them in reverse order
+- **BackgroundComputeAgent** — Run parallel computations on a background thread and exchange completed data buffers with the consumer
+- **EventAggregator** — Publish typed events to strong, weak, or one-time subscriptions
+- **GameStateMachine** — Manage transitions between game states
+- **GameRewindSystem** — Thread-safe singleton that executes operations in batches and rewinds them in reverse order
 - **IRewindable / RewindReason** — Interface and enum for implementing rewindable game operations with categorized reasons
 
 ## Requirements
@@ -64,10 +66,11 @@ _agent = New BackgroundComputeAgent(Of ParticleState)(
 _agent.BeginCompute()
 
 ' During `Update` phase (main thread):
-_agent.TrySwap()  ' Returns True if a buffer swap occurred
+_agent.TrySwapBuffer()  ' Returns True if a buffer swap occurred
 
 ' Access the latest data at any time:
 Dim currentData = _agent.CurrentBufferData
+' Treat the returned array as read-only and do not retain it across buffer swaps.
 
 ' During UnloadContent or shutdown:
 _agent.Dispose()
@@ -76,9 +79,11 @@ _agent.Dispose()
 **How it works:**
 
 1. The background thread runs `Parallel.For` over all indices, writing results into the background buffer
-2. When a computation cycle completes, it sets an atomic swap flag
-3. The main thread calls `TrySwap()` each frame — if the flag is set, the two buffer pointers are exchanged atomically and the `onDataReady` callback fires
-4. No locks are needed on the hot path — only `Interlocked` operations for the swap flag and pointer swap
+2. When a computation cycle completes, it marks its buffer as ready and waits until the consumer accepts it before starting another cycle
+3. The consumer calls `TrySwapBuffer()` — if a buffer is ready, the two buffer pointers are exchanged and the `onDataReady` callback fires
+4. The producer and consumer coordinate buffer ownership with atomic state changes; the producer never writes into a buffer while it is being swapped
+
+`EndCompute()` permanently stops this agent; create a new instance to resume computation. `CurrentBufferData` exposes the underlying array, so consumers must treat it as read-only and use it only until the next successful buffer swap.
 
 ### `GameRewindSystem`
 
@@ -148,7 +153,7 @@ rewindSystem.ClearExecutedHistory()
 1. Register `IRewindable(Of T)` operations before execution
 2. `ExecuteBatch` runs all pending operations and accumulates them in history (multiple batches accumulate)
 3. `TriggerRewind` rewinds all successfully executed operations in reverse order, then clears history
-4. Failed operations (exceptions during `Execute`) are skipped during rewind
+4. Failed operations (exceptions during `Execute`) are omitted from history and skipped during rewind
 5. The `RewindRequested` event fires before any rewind, allowing subscribers to react
 
 ### `RewindReason` Enum
@@ -169,11 +174,32 @@ rewindSystem.ClearExecutedHistory()
 |---|---|
 | `New(dataLength, computeFunc, onDataReady, targetIntervalMs)` | Constructor. `targetIntervalMs` defaults to 33 (≈ 30 fps) |
 | `BeginCompute()` | Starts the background computation loop |
-| `EndCompute()` | Signals the background task to stop |
+| `EndCompute()` | Stops the background task; the instance cannot be restarted |
 | `WaitForStop(timeoutMs)` | Waits for the background task to fully stop (default 3000 ms) |
-| `TrySwap() As Boolean` | Main thread call — checks for new data and swaps buffers if available |
-| `CurrentBufferData As T()` | Gets the current buffer (safe to read from the main thread) |
+| `TrySwapBuffer() As Boolean` | Checks for new data and swaps buffers if available |
+| `TrySwap() As Boolean` | Obsolete alias for `TrySwapBuffer()` |
+| `CurrentBufferData As T()` | Gets the current buffer; treat it as read-only and do not retain it across swaps |
 | `Dispose()` | Stops computation and releases resources |
+
+### `EventAggregator`
+
+| Member | Description |
+|---|---|
+| `Subscribe(Of T)(handler)` | Adds a strong subscription |
+| `SubscribeWeak(Of T)(handler)` | Adds a weak subscription; retain the delegate while it should remain active |
+| `SubscribeOnce(Of T)(handler)` | Invokes the handler at most once, even with concurrent publishes |
+| `Publish(Of T)(message)` | Publishes synchronously to a snapshot of current subscribers |
+| `PublishAsync(Of T)(message, ct)` | Publishes on the thread pool |
+| `ClearHandler(Of T)()` | Clears subscriptions for the specified event type |
+| `ClearAllHandlers()` | Clears all subscriptions |
+
+### `GameStateMachine`
+
+| Member | Description |
+|---|---|
+| `New(initialState)` | Creates a machine with a non-null initial state |
+| `CurrentState` | Gets the current state |
+| `TriggerStateChange()` | Enters the current state, then advances to its non-null `NextState` |
 
 ### `GameRewindSystem(Of T)`
 
@@ -185,9 +211,9 @@ rewindSystem.ClearExecutedHistory()
 | `ExecuteBatch(logAction)` | Executes all pending operations and accumulates history |
 | `TriggerRewind(reason, message, logAction)` | Rewinds all executed operations in reverse order |
 | `PendingRewindableCount As Integer` | Number of pending (not yet executed) operations |
-| `ExecutedCount As Integer` | Number of items in execution history |
+| `ExecutedCount As Integer` | Number of successfully executed items in history |
 | `ClearRewindables()` | Clears all pending operations |
-| `ClearHistory()` | Clears execution history (prevents rewinding cleared items) |
+| `ClearExecutedHistory()` | Clears execution history (prevents rewinding cleared items) |
 | `RewindRequested` | Event raised when a rewind is triggered |
 
 ### `IRewindable(Of T)`
